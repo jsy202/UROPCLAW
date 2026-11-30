@@ -1,247 +1,271 @@
-# UROPCLAW
+<div align="center">
 
-CARLA 차량 감시 영상에서 지정된 색상의 차량을 찾아 알리는 AI perception pipeline입니다.
-YOLO → HSV → Tracking → 현재 목표 색 확인 → Deduplication → VLM 순서로 후보를 줄입니다. 시간적 확인은 비교 검증 후 제외했습니다.
+<img src="docs/images/banner.png" alt="멀티 AI Agent 커뮤니티 기반 차량 환경 정보 공유 및 상황 인지 시스템" width="100%">
 
-## 1. Project Overview
+<h3>CARLA 감시 영상에서 지정 색상 차량을 찾아 Discord로 알리는 멀티 AI 에이전트 시스템<br>VLM 앞단 단계별 필터로 6,000프레임당 VLM 요청 후보를 평균 22.2회로 축소</h3>
 
-**문제:** 감시 카메라의 모든 frame을 VLM(vision-language model)에 보내 "목표 차량인가"를 묻는 방식은 구현은 단순하지만, frame 수만큼 VLM 요청이 발생해 처리 부하와 비용이 커집니다.
+[![tests](https://github.com/jsy202/UROPCLAW/actions/workflows/test.yml/badge.svg)](https://github.com/jsy202/UROPCLAW/actions/workflows/test.yml) ![python](https://img.shields.io/badge/python-3.10-3776AB?logo=python&logoColor=white) ![carla](https://img.shields.io/badge/CARLA-0.9.13-1f6feb) ![yolo](https://img.shields.io/badge/YOLOv8s-detection-00FFFF) ![discord](https://img.shields.io/badge/Discord-4%20agents-5865F2?logo=discord&logoColor=white) [![paper](https://img.shields.io/badge/KSAE%202026%20Spring-paper-B31B1B)](https://www.dbpia.co.kr/journal/articleDetail?nodeId=NODE12895077)
 
-**접근:** 빠르고 저렴한 단계(차량 검출, 색상 필터, 추적, 중복 억제)가 먼저 후보를 선별하고, 남은 후보만 VLM이 검증하도록 단계별 후보 선별 구조를 설계했습니다. 각 단계는 서로 다른 종류의 불필요한 요청을 걸러냅니다.
+[**논문**](#-논문) · [**시스템 구성**](#%EF%B8%8F-시스템-구성) · [**30세트 검증**](#-30세트-검증) · [**문제해결**](#-문제해결) · [**바로 실행**](#-바로-실행) · [**인용**](#-인용)
 
-이 저장소에는 연구 당시 구현과, 연구 종료 후 실제 CARLA 환경에서 수행한 **post-project validation**이 함께 있습니다. 두 결과는 아래에서 분리해 설명합니다.
+<img src="validation/carla_e2e/progressive_filter_study/results/scene_comparison.jpg" alt="CARLA 감시 화면: 맑은 낮, 낮은 태양 고도, 비 오는 낮에서 YOLO 차량 검출" width="95%">
 
-## Key Results (historical post-project validation)
+<sub>CARLA Town10HD 고정 카메라 · 왼쪽부터 맑은 낮 / 낮은 태양 고도 / 비 오는 낮 · YOLOv8s 차량 검출 결과</sub>
 
-아래 Full/Temporal 수치는 시간적 확인을 포함하던 과거 구현의 결과입니다. 이후 추가 비교에서 짧은 검출 출현의 누락과 지연 손실을 확인해 현재 실행 경로에서 시간적 확인을 제거했습니다. 도입→실제 검증→제외의 시행착오 기록은 [단일 6,000프레임 후속 검증](validation/carla_e2e/single_set_filter_study/REPORT.ko.md)에 있습니다.
+</div>
 
-10분 연속 CARLA 감시, 6,000 frames/run, 독립 실행 3회. 네 가지 구성이 동일한 frame과 동일한 YOLO 출력을 공유합니다.
+<br>
 
-| | Run 1 / Run 2 / Run 3 |
-|---|---|
-| Target coverage (Full pipeline) | **9/9, 9/9, 9/9** target 차량이 VLM 단계까지 도달 |
-| HSV 제거 시 VLM trigger | Full 대비 **6.74–7.47배** |
-| Temporal 제거 시 dedup 직전 후보 | Full 대비 **3.22–3.28배** |
-| Dedup 제거 시 VLM trigger | Full 대비 **4.68–5.48배** |
-| Stale-track VLM trigger (수정 후) | **0 / 0 / 0** |
-| Dropped frames / crashes | **0 / 0** |
+## ✨ 핵심 기능
 
-VLM 요청 감소와 target coverage를 함께 검증했습니다. 여기서 "VLM trigger"는 production logic이 VLM을 호출하는 시점을 센 값이며, 이 실험에서 실제 VLM 추론은 수행하지 않았습니다.
+<table>
+<tr>
+<td width="33%" valign="top">
 
-## 2. Architecture
+### 🤖 멀티 에이전트 감시
+AI 에이전트 4개(uropclaw1~4)가 카메라 구역을 나눠 감시. 사용자는 Discord에서 아무 에이전트에게나 한국어로 명령하고, 미션은 에이전트 간 공유.
 
-```mermaid
-flowchart LR
-    A[CARLA RGB camera<br/>10 Hz] --> B[YOLOv8s<br/>vehicle detection]
-    B --> C[HSV<br/>colour labelling]
-    C --> D[IoU tracking]
-    D --> E[Current target-colour gate<br/>matched detections only]
-    E --> F[Target-level<br/>deduplication]
-    F --> G[VLM verification<br/>candidate]
-    G --> H[AlertPolicy<br/>→ alert]
-```
+</td>
+<td width="33%" valign="top">
+
+### 🔍 단계별 후보 선별
+YOLO → HSV 색상 → 추적 → 목표 색 선별 → 중복 억제 순서로 후보를 줄인 뒤, 남은 후보만 VLM이 확인.
+
+</td>
+<td width="33%" valign="top">
+
+### 🔔 실시간 경보
+목표 차량 확인 시 검출 이벤트 기록 후 Discord 채널에 한국어로 보고.
+
+</td>
+</tr>
+</table>
+
+> 모든 프레임을 VLM에 보내 "목표 차량인가"를 묻는 방식은 단순하지만, 프레임 수만큼 요청이 생겨 부하와 비용이 큼. 빠르고 가벼운 단계가 먼저 후보를 거르고, VLM은 마지막 확인만 담당하는 구조.
+
+<br>
+
+## 📄 논문
+
+<table>
+<tr>
+<td>
+
+**멀티 AI Agent 커뮤니티 기반 차량 환경 정보 공유 및 상황 인지 시스템**<br>
+*Multi-AI Agent Community-Based System for Information Sharing and Situation Awareness in Vehicle Environments*
+
+이유성, 정승욱, 이윤수, 김종찬 · 국민대학교<br>
+<sub>YuSeong Lee, SeungYook Jung, YunSoo Lee, Jong-Chan Kim</sub><br>
+2026 한국자동차공학회 춘계학술대회, p. 1613, 2026년 5월
+
+[![DBpia](https://img.shields.io/badge/DBpia-논문%20보기-005BAC)](https://www.dbpia.co.kr/journal/articleDetail?nodeId=NODE12895077)
+[![code](https://img.shields.io/badge/연구%20당시%20코드-research--baseline-555)](https://github.com/jsy202/UROPCLAW/tree/research-baseline)
+
+</td>
+</tr>
+</table>
+
+키워드: Multi-Agent System · Inter-Agent Communication · AI Assistant · Active Information Sharing
+
+<br>
+
+## ⚙️ 시스템 구성
+
+<p align="center">
+<img src="docs/images/system.png" alt="사용자 ↔ Discord AI 에이전트 4개(각자 YOLO·HSV·추적·중복 억제·VLM) ← CARLA 카메라" width="100%">
+</p>
 
 | 단계 | 역할 |
 |---|---|
-| YOLOv8s | frame에서 차량(car, bus, truck, motorcycle) bounding box를 검출합니다. |
-| HSV colour labelling | 모든 검출 box의 중앙 HSV 분포로 색상 라벨을 붙입니다. 목표 색이 아닌 차량의 제외는 추적 뒤 current-colour gate에서 수행합니다. |
-| IoU tracking | frame 간 box를 IoU로 연결해 track ID를 유지합니다. |
-| Current target-colour gate | 이번 frame에서 실제로 매칭된 차량의 현재 HSV 색이 목표 색이면 즉시 후보로 보냅니다. unknown과 미매칭 track은 제외합니다. |
-| Deduplication | target(track) 단위 30초 cooldown과 track 분할 연속성 판단으로, 같은 차량의 반복 VLM 요청을 억제합니다. 서로 다른 대상을 구분하도록 설계했으나, 잘못된 track 재연결·fragment 병합으로 다른 차량을 억제할 수 있습니다. |
-| VLM | 남은 후보 crop을 검증합니다. production에서는 `claude --print` CLI를 호출하며, 실패 시 fail-open으로 동작합니다. |
-| AlertPolicy | 미션 조건과 VLM 결과를 확인한 뒤 detection event를 기록하고 경보를 보냅니다. |
+| YOLOv8s | 프레임에서 차량(car, bus, truck, motorcycle) bounding box 검출 |
+| HSV 색상 라벨 | 검출 box 중앙의 HSV 분포로 색상 라벨 부여 |
+| IoU 추적 | 프레임 간 box를 IoU로 연결해 track ID 유지 |
+| 목표 색 선별 | 이번 프레임에 실제로 매칭된 차량 중 현재 색이 목표 색인 것만 후보로 전달 |
+| 대상별 중복 억제 | track 단위 30초 cooldown, 끊긴 track의 연속성 판단으로 같은 차량의 반복 요청 억제 |
+| VLM | 남은 후보 crop 확인 (`claude --print` CLI, 실패 시 fail-open) |
+| AlertPolicy | 미션 조건과 VLM 결과 확인 후 검출 이벤트 기록, Discord 경보 |
 
-- CARLA actor ID는 **validation ground truth로만** 사용하며, production 판단에는 쓰지 않습니다.
-- 코드 기준 상세 구조: [pipeline_architecture.md](validation/pipeline_architecture.md)
+코드 기준 상세 구조: [pipeline_architecture.md](validation/pipeline_architecture.md)
 
-## 3. Historical Research vs Post-project Validation
+<br>
 
-### Historical Research
+## 🧪 30세트 검증
 
-- CARLA 기반 차량 감시, YOLO / HSV / Tracking / VLM pipeline, 4개 Discord agent 구조로 구현했습니다.
-- 발표: 한국자동차공학회 2026 춘계학술대회, 「멀티 AI Agent 커뮤니티 기반 차량 환경 정보 공유 및 상황 인지 시스템」
-- 정승육(SeungYook Jung): 제2저자
-- 연구 당시 코드: tag [`research-baseline`](https://github.com/jsy202/UROPCLAW/tree/research-baseline). 당시 README 원문: [docs/original_research_readme.md](docs/original_research_readme.md)
-- 연구 당시 기록된 수치(46,372 / 28,736 / 3,298 / 53)는 측정 단위와 조건을 현재 validation 기준으로 확인할 수 없습니다. 그래서 headline 성과로 쓰지 않고, 아래 validation 결과와도 비교하지 않습니다.
+환경과 차량 조건을 바꾼 테스트 세트 30개(세트당 10 Hz × 600초 = 6,000프레임, 총 180,000프레임)로 필터 구성과 처리 순서를 비교.
 
-### Post-project Validation
+<p align="center">
+<img src="docs/images/funnel.png" alt="30세트 평균: YOLO 8,681.43 → HSV 384.50 → 중복 억제 22.23, 목표 차량 포함 180 → 179 → 177/180" width="100%">
+</p>
 
-연구 종료 후 별도로 수행한 검증입니다. 모든 수치는 이 저장소에 커밋된 실행 결과 파일에서 나왔습니다.
+| 환경 | 차량 수 | 시드 | 세트 수 |
+|---|---|---|---:|
+| 맑은 낮 (태양 고도 60°) | 30대 · 70대 | 101, 102, 201, 202, 203 | 10 |
+| 낮은 태양 고도 (8°, 구름 70%) | 30대 · 70대 | 동일 5개 | 10 |
+| 비 오는 낮 (강수 65%, 젖은 노면 90%) | 30대 · 70대 | 동일 5개 | 10 |
 
-- **Experiment A**: 동적 다차량 system integration / stability validation
-- **Experiment B v2**: 10분 연속 감시 4-way ablation (핵심 결과)
-- 검증 중 발견해 수정한 production 결함 2건
-- 이보다 앞서 합성 입력 replay로 수행한 failure-handling 검증 (아래 "Earlier replay-based validation")
+- 조명·비: HSV 색 판별이 밝기, 그림자, 반사에 따라 달라지는지 확인
+- 차량 30/70대: 가림, 겹침, 추적 끊김이 중복 억제에 주는 영향 확인
+- 시드 5개: 차량 종류, 색상 배치, 주행 상황이 다른 반복 확보
 
-전체 문서 목록: [validation/carla_e2e/README.md](validation/carla_e2e/README.md)
+<p align="center">
+<img src="docs/images/conditions.png" alt="조건별 평균 VLM 요청 후보: 맑은 낮 17.4/24.8, 낮은 태양 18.8/28.8, 비 17.2/26.4" width="100%">
+</p>
 
-## 4. Experiment A: Dynamic Multi-Vehicle System Validation
+| 전체 차량 | 목표 차량 (파란색) | 세트 수 | 6,000프레임당 평균 VLM 요청 후보 |
+|---|---|---:|---:|
+| 30대 | 3~4대 | 15 | **17.8** |
+| 70대 | 8~9대 | 15 | **26.7** |
+| 전체 | | 30 | **22.23** (YOLO 후보 대비 99.74% 감소) |
 
-**질문:** 실제 CARLA 동적 다차량 환경에서 production pipeline이 end-to-end로 정상 동작하는가?
+<details>
+<summary><b>대표 한 세트 (맑은 낮 · 차량 30대 · 시드 101)</b></summary>
 
-이 실험의 목적은 성능 감소율 측정이 아니라 system integration과 안정성 검증입니다.
+| 단계 | VLM 요청 후보 | 목표 차량 포함 |
+|---|---:|---:|
+| YOLO 후보 | 8,167 | 4/4 |
+| + HSV | 317 | 4/4 |
+| + 대상별 중복 억제 | **19** | **4/4** |
+| + 연속 3프레임 확인 (N3) | 18 | 4/4 |
 
-**조건**
-- CARLA 0.9.13 Town10HD_Opt, synchronous 0.1 s tick, Real YOLOv8s on RTX 3060
-- 제어 차량 16대(background 15 + probe 1), fixed camera 800×600 FOV 90
-- Target(파란 probe) / Non-target(같은 장면에서 probe 색만 빨강) 각 10회
-- Fake VLM / Fake Alert 사용
+목표 차량 4대를 모두 유지하면서 후보 8,167 → 19회 (99.77% 감소).
 
-**결과**
+세트별 30행: [thirty_set_conditions.csv](validation/carla_e2e/single_set_filter_study/results/thirty_set_conditions.csv) · 구성과 평균: [EXPERIMENT_CONTEXT.ko.md](validation/carla_e2e/single_set_filter_study/EXPERIMENT_CONTEXT.ko.md)
 
-| | Target | Non-target |
+</details>
+
+<br>
+
+## 🛠️ 문제해결
+
+### 1. 연속 프레임 확인 단계 제외
+
+- **문제.** 순간 오검출을 거르려고 넣은 연속 3프레임 확인(N3)이 짧게 보였다 사라지는 목표 차량을 놓치고, 확인을 늦춤.
+- **검증.** 같은 YOLO 출력을 모든 구성에 넣고 N3 유무만 비교.
+
+| 30세트 합계 | 중복 억제까지 | + N3 |
+|---|---:|---:|
+| VLM 요청 후보 | 667 | 561 |
+| 목표 차량 포함 | **177/180** | 173/180 |
+| 확인 지연 p95 | 약 0.2초 | 약 0.6초 (약 3배) |
+
+- **결정.** 추가 절감(667 → 561)에 비해 지연 증가와 목표 차량 누락이 커서 운영 경로에서 제외.
+
+### 2. 사라진 track이 계속 후보로 올라가는 문제
+
+- **문제.** 이번 프레임에 매칭되지 않은 track까지 확인 단계에 들어가, 사라진 차량이 마지막 색으로 계속 투표. 과거 bbox로 현재 프레임을 잘라 빈 도로 이미지가 VLM 후보가 됨.
+- **수정.** 이번 프레임에 실제로 매칭된 track(`disappeared == 0`)만 반영 ([`a25c6ae`](https://github.com/jsy202/UROPCLAW/commit/a25c6ae)).
+- **결과.** stale 후보 0, stale 요청 0. 수정 후 요청 crop 65장 모두 실제 차량.
+
+<table>
+<tr>
+<td width="30%" align="center" valign="top"><img src="validation/carla_e2e/continuous_ablation_v2/evidence/before_after/before_v1_run2_full_stale_trigger_f1300_t77.jpg" width="100%"><br><sub>수정 전 · 빈 도로가 VLM 후보</sub></td>
+<td width="70%" align="center" valign="top"><img src="validation/carla_e2e/continuous_ablation_v2/evidence/before_after/after_v2_all_full_trigger_crops.jpg" width="100%"><br><sub>수정 후 · 요청 crop 전체에 실제 차량</sub></td>
+</tr>
+</table>
+
+### 3. 다른 차량까지 막던 전역 cooldown
+
+- **문제.** 카메라 하나에 30초 cooldown 하나만 걸려, 서로 다른 목표 차량도 30초 안에 나타나면 차단. 목표 차량 9대 중 5~6대만 VLM 도달.
+- **수정.** track 단위 30초 cooldown으로 변경. 새 track은 같은 색, 직전 후보 2.0초 이내, 중심 거리가 box 대각선 이내일 때만 같은 차량으로 보고 억제.
+- **결과.** 목표 차량 도달 5~6/9 → **9/9** (10분 연속 감시 3회 모두).
+
+두 수정의 회귀 테스트: [test_dedup_and_stale_tracks.py](tests/unit/test_dedup_and_stale_tracks.py) (수정 전 코드에서 실패, 수정 후 통과)
+
+<details>
+<summary><b>시스템 통합 검증 (CARLA 동적 다차량)</b></summary>
+
+| | 목표 차량 (파랑) | 비목표 차량 (빨강) |
 |---|---|---|
-| Success | 10/10 | 10/10 |
-| Target event / false target event | 10 / 0 | 0 / 0 |
+| 성공 | 10/10 | 10/10 |
+| 목표 이벤트 / 오경보 | 10 / 0 | 0 / 0 |
 
-- 매 run에서 background 15/15대가 실제로 이동했고, 한 frame 최대 YOLO 차량 검출은 4개였습니다.
-- dropped frame 0, crash 0, 매 run actor 17/17 정리.
-- 실행 과정에서 validation harness 결함 9건을 재현하고 수정했습니다. 예: Traffic Manager lifecycle에서 발생한 native abort(exit 134), synchronous sensor frame skip, 구조물 내부에 배치된 카메라.
-- 상세: [validation report](validation/carla_e2e/multivehicle/validation_report.md) · [defects](validation/carla_e2e/multivehicle/evidence/defects/DEF-MV-01-09.md)
+- CARLA 0.9.13 Town10HD_Opt, 0.1초 동기 tick, YOLOv8s (RTX 3060), 차량 16대
+- 프레임 누락 0, crash 0, 매 실행 actor 17/17 정리
+- 상세: [validation_report.md](validation/carla_e2e/multivehicle/validation_report.md)
 
-## 5. Experiment B v2: 10-Minute Continuous Monitoring Ablation
+</details>
 
-**질문:** 동일한 10분 동적 traffic에서 HSV, Temporal Confirmation, Deduplication은 VLM workload에 각각 어떤 영향을 주는가?
+<br>
 
-**조건**
-- 600 s, 10 Hz, 6,000 input frames/run, 독립 실행 3회
-- TM autopilot 차량 70대, 8색 palette(파랑 9대)
-- Real YOLOv8s를 frame당 한 번만 실행하고, 같은 frame·YOLO 출력·HSV 결과를 네 branch에 동일하게 전달
-- branch마다 tracker / temporal / dedup state를 독립 instance로 운용
-- 실제 VLM은 호출하지 않고 VLM trigger만 집계
+## 🚀 바로 실행
 
-**VLM triggers**
-
-| Configuration | Run 1 | Run 2 | Run 3 | Interpretation |
-|---|---:|---:|---:|---|
-| Full | 19 | 23 | 23 | 최종 production pipeline |
-| No HSV | 142 | 156 | 155 | Full 대비 6.74–7.47배 |
-| No Temporal | 22 | 29 | 29 | Full 대비 1.16–1.26배 |
-| No Dedup | 89 | 126 | 126 | Full 대비 4.68–5.48배 |
-
-**Dedup 직전 후보 수**
-
-| Configuration | Run 1 | Run 2 | Run 3 | Full 대비 |
-|---|---:|---:|---:|---:|
-| Full | 89 | 126 | 126 | 1.00x |
-| No Temporal | 292 | 407 | 406 | 3.22–3.28x |
-
-**각 단계의 역할** (동일 traffic에 대한 ablation comparison이며, 인과 효과로 단정하지 않습니다)
-- **HSV:** 비대상 색 차량을 VLM 후보에서 제거하는 주된 필터링 단계입니다.
-- **Temporal:** 순간 검출이나 불안정한 후보가 dedup에 도달하기 전에 줄입니다(후보 3.22–3.28배 감소). 최종 trigger 차이(1.16–1.26배)가 작은 이유는, 남은 반복 요청을 dedup이 다시 억제하기 때문입니다.
-- **Dedup:** 같은 target의 반복 VLM 요청을 억제합니다.
-
-6,000 frame과 19–23 trigger 사이의 차이를 하나의 "필터링 효과"로 묶지 않았습니다. 각 단계는 서로 다른 종류의 요청을 줄입니다.
-
-**Target coverage (Full pipeline)**
-
-| Stage | Run 1 | Run 2 | Run 3 |
-|---|---:|---:|---:|
-| Entered FOV | 9 | 9 | 9 |
-| YOLO detected | 9 | 9 | 9 |
-| HSV passed | 9 | 9 | 9 |
-| Tracked | 9 | 9 | 9 |
-| Confirmed | 9 | 9 | 9 |
-| VLM reached | 9 | 9 | 9 |
-
-- 다른 target의 cooldown 때문에 차단된 target: 0
-- stale-track confirmation 후보 0, stale-track VLM trigger 0
-- 모든 trigger bbox가 해당 frame의 실제 detection이었습니다.
-- 상세: [validation report](validation/carla_e2e/continuous_ablation_v2/validation_report.md) · [before/after](validation/carla_e2e/continuous_ablation_v2/before_after_summary.csv) · [target funnel](validation/carla_e2e/continuous_ablation_v2/target_actor_funnel.csv)
-
-## 6. Production Defects Found and Fixed
-
-Experiment B v1 결과를 분석하다가 production logic의 결함 2건을 발견했습니다. 수정은 [`a25c6ae`](https://github.com/jsy202/UROPCLAW/commit/a25c6ae)에 있으며, 회귀 테스트([tests/unit/test_dedup_and_stale_tracks.py](tests/unit/test_dedup_and_stale_tracks.py))는 수정 전 코드에서 실패하고 수정 후 통과합니다.
-
-### Stale Track Confirmation
-
-- **문제:** `YoloWorker`가 이번 frame에서 매칭되지 않은(disappeared) track까지 `TemporalConfirm.update`에 넣고 있었습니다.
-- **영향:** 사라진 track이 마지막 색으로 계속 투표해 confirmation을 통과했고, 과거 bbox로 현재 frame을 crop해 빈 도로 이미지가 VLM 후보가 될 수 있었습니다. v1 Run 3 기준 Full 후보 88/215개, trigger 4/11개가 stale track에서 나왔습니다.
-- **수정:** `disappeared == 0`인, 이번 frame에서 매칭된 track만 temporal evidence를 갱신합니다. 그 결과 후보 bbox는 항상 현재 frame의 detection bbox입니다.
-- **결과:** stale 후보 0, stale trigger 0. Full trigger crop 65장 모두에 실제 차량이 있습니다.
-
-### Global Dedup Cooldown
-
-- **문제:** camera agent 하나에 30초 cooldown 하나만 적용돼, 서로 다른 target도 30초 안에 나타나면 차단됐습니다. v1에서는 target 차량 9대 중 5–6대만 VLM에 도달했습니다.
-- **수정:** target(track) 단위 30초 cooldown으로 바꿨습니다. 새 track은 다음 조건을 모두 만족할 때만 같은 차량의 분할 track으로 보고 억제합니다.
-  - confirmed 색이 같음
-  - 해당 target의 마지막 후보로부터 2.0초 이내 (tracker의 기존 reconnect window 값)
-  - 중심이 box 대각선 길이 이내
-- production에서 실제로 얻을 수 있는 정보(camera, track, 색, bbox, 시간)만 사용하고, CARLA actor ID는 쓰지 않습니다.
-- **결과:** target coverage가 5–6/9에서 9/9로 개선됐고, 다른 차량의 cooldown 때문에 차단된 target은 0입니다.
-
-수정 전(v1)과 수정 후(v2)는 서로 다른 실행이며 traffic이 bit 단위로 같지 않습니다. 그래서 절대값 비교보다 각 run 안의 branch 비교를 우선했습니다.
-
-## 7. Evidence
-
-| | |
-|---|---|
-| ![Dynamic traffic, 4 YOLO detections](validation/carla_e2e/multivehicle/evidence/smoke/max_detections_annotated.png)<br/>Experiment A: 동적 traffic, 한 frame 최대 4대 검출 | ![Target HSV pass](validation/carla_e2e/continuous_ablation_v2/evidence/runs/run2/evidence/stages/actor005_2_hsv_passed.jpg)<br/>Experiment B v2: target 차량 HSV blue 통과 |
-| ![Temporal confirmation](validation/carla_e2e/continuous_ablation_v2/evidence/runs/run2/evidence/stages/actor005_4_confirmed.jpg)<br/>Temporal confirmation (흰 box = CARLA ground truth) | ![VLM trigger](validation/carla_e2e/continuous_ablation_v2/evidence/runs/run2/evidence/stages/actor005_5_vlm_reached.jpg)<br/>VLM trigger (현재 frame의 detection bbox) |
-| ![Duplicate suppressed](validation/carla_e2e/continuous_ablation_v2/evidence/runs/run2/evidence/dedup_suppressed/same_target_cooldown_1_f0309.jpg)<br/>같은 target의 반복 요청 억제 | ![New target allowed](validation/carla_e2e/continuous_ablation_v2/evidence/runs/run2/evidence/new_target_within_30s/f1035_t65.jpg)<br/>다른 target이 직전 trigger 3.5초 뒤 VLM에 정상 도달 (이전 정책에서는 차단) |
-
-Stale track 수정 전/후: [수정 전 빈 도로 crop](validation/carla_e2e/continuous_ablation_v2/evidence/before_after/before_v1_run2_full_stale_trigger_f1300_t77.jpg) · [수정 후 전체 Full trigger crop](validation/carla_e2e/continuous_ablation_v2/evidence/before_after/after_v2_all_full_trigger_crops.jpg)
-
-## 8. Remaining Limitations
-
-- **실험 범위:** map 1개, camera pose 1개, traffic 구성 1개 중심이며, 다른 map·날씨·조명·카메라 조건으로 일반화할 수 없습니다.
-- **재현성:** 3회 실행은 서로 bit 단위로 같지 않습니다. 렌더링/추론 차이와 Traffic Manager 차이 때문이며, 3회로는 신뢰구간을 낼 수 없습니다.
-- **VLM:** Experiment B는 VLM trigger만 집계했고 실제 VLM을 호출하지 않았습니다. Real VLM의 정확도와 지연은 측정하지 않았습니다.
-- **Track fragmentation:** 차량이 거리 배너 뒤를 지나며 track이 끊기면, 같은 차량이 다시 trigger되는 경우가 run당 4–5건 남았습니다. 완전히 해결하려면 appearance-based Re-ID가 필요하지만, 이번 범위를 넘어 limitation으로 관리했습니다. 연속성 규칙의 threshold는 결과를 보고 조정하지 않았습니다.
-- **재방문:** Re-ID가 없기 때문에 30초 이후 다시 나타난 같은 차량은 새 요청이 됩니다(run별 4–9건).
-- **Ground truth 라벨:** `vehicle.micro.microlino`는 지정한 색과 무관하게 몸체가 파랗게 렌더링되어, ground truth 상 non-target으로 분류된 차량이 실제로는 파란색이었습니다(crop으로 확인).
-- **Latency:** synchronous CARLA에서 측정한 처리 시간은 실제 도로 환경의 실시간 latency가 아닙니다.
-- **YOLO weight:** 원래 연구 weight를 쓸 수 없어, 새로 받은 pretrained YOLOv8s를 사용했습니다.
-
-상세: [Experiment B v2 limitations](validation/carla_e2e/continuous_ablation_v2/limitations.md) · [Experiment A limitations](validation/carla_e2e/multivehicle/limitations.md)
-
-## Earlier replay-based validation
-
-CARLA 실험에 앞서, 합성 입력 replay와 Fake detector / VLM / Alert로 pipeline의 데이터 전달과 장애 처리를 검증했습니다. 이 과정에서 지표 결함 6건(U01–U06)을 테스트로 재현하고 수정했습니다. 예를 들어 VLM timeout과 오류가 지표에 나타나지 않던 문제, 평가 baseline에 dedup이 잘못 적용되던 문제입니다. 이 결과는 합성 조건의 결과이며 실제 운영 수치가 아닙니다.
-[test report](validation/test_report.md) · [benchmark](validation/benchmark.md) · [limitations](validation/limitations.md)
-
-## Single-set filter validation
-
-최신 평가 기준은 **한 녹화6,000프레임 안에 목표 차량 각각이 최소 한 번 최종 후보에 포함되는가**입니다. 목표 차량4대를 모두 포함하면서 YOLO 후보8,167→HSV317→대상별 중복 억제19회로 줄였습니다(99.77% 감소). 같은 차량의 재등장 누락과 차량 자체의 미검출은 구분합니다.
-
-N3는 차량4/4로 같고 후보를19→18회로1회 더 줄였지만 확인 지연p95가0.225→0.435초로 늘었습니다. N3 제외는 추가 이득 대비 지연·복잡도를 고려한 선택입니다. 후보 수만 최소화하면 N7은12회지만 지연p95가3.55초이므로19회가 모든 구성에서 절대 최소라고 주장하지 않습니다. 시간적 확인 없는 배치 비교에서는 기존 배치와 late-HSV 배치가19회로 동률입니다.
-
-[최종 결과·자소서 정리](validation/carla_e2e/single_set_filter_study/USER_SUMMARY.ko.md). [왜30세트였는지·환경별 차이·전체 평균](validation/carla_e2e/single_set_filter_study/EXPERIMENT_CONTEXT.ko.md). 전체30세트의 평균은22.23회이며 검출 목표 차량177/180이 최종 후보에 포함됐으므로 전체 무손실 결과는 아닙니다. 실험용26회 수정안은 이번 차량 단위 목적에 맞춰 채택하지 않았고 운영 기본 경로도 바꾸지 않았습니다. 한 세트 결과와30세트 평균은 구분해 제시합니다.
-
-### 자소서용 요약
-
-> VLM 기반 차량 탐지 시스템에서 VLM에 전달할 프레임을 줄이기 위해 YOLO를 앞단에 배치하고, 색상 선별·중복 억제·연속 프레임 확인을 필터 후보로 검토했습니다. 환경과 차량 조건을 바꾼 30개 테스트 세트로 구성과 처리 순서를 비교했습니다. 연속 프레임 확인은 추가 절감 효과에 비해 확인 지연 p95가 약 3배로 늘고 목표 차량 누락이 증가해 제외했습니다. 배치 대안 중 목표 차량 포함과 전달량의 균형이 가장 좋았던 ‘YOLO → 색상 정보를 활용한 추적 → 목표 색 선별 → 중복 억제 → VLM’ 순서를 유지했으며, 6,000프레임당 차량 30대 조건에서는 평균 17.8프레임, 70대 조건에서는 평균 26.7프레임을 VLM 검증 후보로 선별했습니다.
-
-## Earlier thirty-recording comparison
-
-아래는 한 세트·추가 누락0 요구로 바뀌기 전의30개 전체 비교 기록입니다. 최신 단일6,000프레임 결과와 섞어 해석하지 않습니다.
-
-10Hz × 시뮬레이션 10분 × 실행당 6,000장인 녹화 30개, 총 180,000장으로 28개 구성을 비교했습니다. 처음 40개 계획에서 사용자 요청으로 30번째에 수집을 끝냈습니다. 개발 12개에서 설정을 고정하고 평가 18개에 적용했으며, 실제 VLM은 호출하지 않았습니다.
-
-필터를 YOLO 후보 → HSV 추가 → 대상별 중복 억제 추가 → 연속 확인 추가·검토 순으로 비교했습니다. 평가 자료의 요청은 156,109 → 6,088 → 363 → 294회, 목표 출현 도달은 309 → 294 → 276 → 232건이었습니다. 요청 절감과 함께 발생한 도달 손실도 보고합니다.
-
-이번 운영 기준의 권장 구조는 **HSV 라벨 → 추적 → 현재 목표 색 선별 → 대상별 중복 억제**입니다. N3는 요청을 19.0% 더 줄였지만 N1 대비 목표 출현 도달률이 14.24%p 낮았고, 확인 지연 p95가 0.10초에서 0.70초로 늘었습니다. 연속 확인은 효과가 전혀 없다는 뜻이 아니라, 사전 목표 손실·지연 기준을 충족하지 못해 제외한 시행착오로 기록했습니다. N2와 배치 변경의 교환 관계도 공개하며 유일한 절대 최적을 주장하지 않습니다.
-
-[결론·구조·수치](validation/carla_e2e/progressive_filter_study/SUMMARY.ko.md) · [전체 보고서](validation/carla_e2e/progressive_filter_study/REPORT.ko.md) · [실제 문제와 해결 과정](validation/carla_e2e/progressive_filter_study/RESEARCH_LOG.ko.md) · [비교 그래프](validation/carla_e2e/progressive_filter_study/results/progressive_additions.png) · [장면 이미지](validation/carla_e2e/progressive_filter_study/results/scene_comparison.jpg)
-
-앞선 [3분·1,800장 탐색 실험](validation/carla_e2e/temporal_filter_study/README.md)은 별도 보존하며, 새 평가 자료와 섞지 않았습니다. 전체 원본은 로컬에 보관하고 코드·결과표·대표 이미지를 저장소에 포함합니다.
-
-## Tests
+CARLA, GPU, Discord 없이 전체 파이프라인 테스트 가능 (가짜 검출기·VLM·경보 사용).
 
 ```bash
+git clone https://github.com/jsy202/UROPCLAW.git && cd UROPCLAW
 pip install -r requirements-test.txt
-python3 -m pytest          # 153 passed, 1 skipped on validation host (CARLA·GPU·VLM·Discord 불필요)
+
+python -m pytest                                                   # 157 passed, 2 skipped
+python tools/replay_benchmark.py --modes proposed --frames 30 --out benchmark.json
 ```
 
-skip된 1건은 수정 전 production logic을 재현하던 v1 shadow branch의 과거 equivalence test로, 사유를 테스트 안에 명시했습니다. CARLA host 실행 방법은 [validation/carla_e2e/README.md](validation/carla_e2e/README.md)에 있습니다.
+<details>
+<summary><b>🔧 CARLA + Discord 전체 실행</b></summary>
 
-## What I Validated
+| 단계 | 명령 |
+|---|---|
+| 1. CARLA 서버 | `./CarlaUE4.sh -RenderOffScreen` (포트 2000) |
+| 2. 환경 변수 | `.env`에 Discord 봇 토큰 4개, `CARLA_HOST`, `CARLA_PORT`, `CARLA_MAP` 등 설정 |
+| 3. OpenClaw 게이트웨이 | `docker compose up -d --build` |
+| 4. 파이프라인 | `pip install -r harness/requirements.txt && python harness/start.py` |
+| 5. 명령 | Discord에서 아무 에이전트에게 "파란 차 찾아줘" |
 
-- CARLA 동적 다차량 감시 환경에서 YOLO → HSV → Tracking → Temporal → Dedup pipeline을 end-to-end로 검증했습니다(Target 10/10, Non-target 10/10).
-- 10분 연속 6,000-frame 실험에서 동일 입력 4-way ablation을 설계했습니다. HSV 제거 시 VLM trigger가 6.74–7.47배, Dedup 제거 시 4.68–5.48배, Temporal 제거 시 dedup 직전 후보가 3.22–3.28배 늘어남을 측정했습니다.
-- 검증 과정에서 stale track confirmation과 global dedup cooldown 결함을 발견해 production 코드를 수정했고, 수정 후 3회 모두에서 target coverage 9/9와 stale trigger 0을 확인했습니다.
-- 남은 한계(track fragmentation, Re-ID 부재, 단일 scene)는 숨기지 않고 수치와 함께 기록했습니다.
+연구 당시 상세 사용법: [original_research_readme.md](docs/original_research_readme.md) · CARLA 검증 실행: [validation/carla_e2e/README.md](validation/carla_e2e/README.md)
+
+</details>
+
+<br>
+
+## 🗂️ 프로젝트 구조
+
+```text
+UROPCLAW
+├─ harness/
+│   ├─ core/            파이프라인 · 미션 · 오케스트레이터
+│   ├─ perception/      YOLO · HSV · 추적 · 중복 억제
+│   ├─ agent/           Discord 메시지 파싱 · 전송
+│   ├─ gateway/         OpenClaw 연동
+│   └─ policy/          경보 정책
+├─ tests/               unit · integration · validation (159개)
+├─ tools/               replay 벤치마크
+├─ validation/carla_e2e/
+│   ├─ single_set_filter_study/     30세트 정리 · 대표 세트
+│   ├─ progressive_filter_study/    필터 단계별 비교 · 그래프
+│   ├─ continuous_ablation_v2/      10분 연속 감시 · 결함 수정 전후
+│   └─ multivehicle/                시스템 통합 검증
+├─ docker-compose.yml   OpenClaw 게이트웨이 (에이전트 4개)
+└─ docs/images/         README 그림
+```
+
+<br>
+
+## 📚 문서
+
+| 문서 | 내용 |
+|---|---|
+| [EXPERIMENT_CONTEXT.ko.md](validation/carla_e2e/single_set_filter_study/EXPERIMENT_CONTEXT.ko.md) | 30세트 구성 이유, 조건별 차이, 평균 |
+| [SUMMARY.ko.md](validation/carla_e2e/progressive_filter_study/SUMMARY.ko.md) | 필터 단계별 비교 결론 |
+| [RESEARCH_LOG.ko.md](validation/carla_e2e/progressive_filter_study/RESEARCH_LOG.ko.md) | 문제와 해결 과정 기록 |
+| [continuous_ablation_v2](validation/carla_e2e/continuous_ablation_v2/validation_report.md) | 10분 연속 감시, 결함 수정 전후 |
+| [pipeline_architecture.md](validation/pipeline_architecture.md) | 코드 기준 파이프라인 구조 |
+| [original_research_readme.md](docs/original_research_readme.md) | 연구 당시 README 원문 |
+
+<br>
+
+## 📝 인용
+
+```bibtex
+@inproceedings{lee2026multiagent,
+  title     = {멀티 AI Agent 커뮤니티 기반 차량 환경 정보 공유 및 상황 인지 시스템},
+  author    = {이유성 and 정승욱 and 이윤수 and 김종찬},
+  booktitle = {2026년 한국자동차공학회 춘계학술대회},
+  pages     = {1613},
+  year      = {2026},
+  month     = may,
+  publisher = {한국자동차공학회}
+}
+```
 
 ## License
 
-연구/교육 목적으로 제작했습니다. CARLA는 [CARLA 라이선스](https://carla.org/), YOLOv8은 [AGPL-3.0](https://github.com/ultralytics/ultralytics)을 따릅니다.
+연구·교육 목적. CARLA는 [CARLA 라이선스](https://carla.org/), YOLOv8은 [AGPL-3.0](https://github.com/ultralytics/ultralytics)을 따름.
